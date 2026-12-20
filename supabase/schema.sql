@@ -95,6 +95,13 @@ CREATE TRIGGER orders_updated_at
   FOR EACH ROW
   EXECUTE FUNCTION public.handle_updated_at();
 
+-- Explicit role grants (required on newer Supabase projects)
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+GRANT INSERT ON public.contacts TO anon, authenticated;
+GRANT ALL ON public.contacts TO service_role;
+GRANT SELECT, INSERT ON public.orders, public.order_items TO anon, authenticated;
+GRANT ALL ON public.orders, public.order_items TO service_role;
+
 -- Enable realtime on orders (ignore error if already added)
 DO $$
 BEGIN
