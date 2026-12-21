@@ -2,14 +2,13 @@
 
 import { createClient } from "@supabase/supabase-js";
 import { Resend } from "resend";
+import { checkRateLimit, EMAIL_RE, sanitizeText } from "@/lib/security";
 
 export interface ContactActionState {
   success: boolean;
   message: string;
   fieldErrors?: Partial<Record<"name" | "email" | "message", string>>;
 }
-
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export async function submitContact(
   _prevState: ContactActionState,
@@ -24,20 +23,29 @@ export async function submitContact(
     };
   }
 
-  // 2. Validate inputs
-  const name = String(formData.get("name") || "").trim();
-  const email = String(formData.get("email") || "").trim();
-  const message = String(formData.get("message") || "").trim();
+  // 2. Rate limit (5 submissions / minute per IP)
+  const rl = await checkRateLimit("contact_form", 5, 60_000);
+  if (!rl.allowed) {
+    return {
+      success: false,
+      message: `Too many requests. Please wait ${rl.retryAfterSec}s before trying again.`,
+    };
+  }
+
+  // 3. Sanitize & validate inputs
+  const name = sanitizeText(String(formData.get("name") || ""), 120);
+  const email = sanitizeText(String(formData.get("email") || ""), 254).toLowerCase();
+  const message = sanitizeText(String(formData.get("message") || ""), 3000);
   const turnstileToken = String(formData.get("cf-turnstile-response") || "").trim();
 
   const fieldErrors: ContactActionState["fieldErrors"] = {};
-  if (name.length < 2 || name.length > 120) {
+  if (name.length < 2) {
     fieldErrors.name = "Please enter your name (2–120 characters).";
   }
-  if (!EMAIL_RE.test(email) || email.length > 254) {
+  if (!EMAIL_RE.test(email)) {
     fieldErrors.email = "Please enter a valid email address.";
   }
-  if (message.length < 5 || message.length > 3000) {
+  if (message.length < 5) {
     fieldErrors.message = "Please enter a short message (5–3000 characters).";
   }
   if (Object.keys(fieldErrors).length > 0) {
@@ -48,7 +56,7 @@ export async function submitContact(
     };
   }
 
-  // 3. Optional Cloudflare Turnstile verification
+  // 4. Optional Cloudflare Turnstile verification
   const turnstileSecret = process.env.TURNSTILE_SECRET_KEY;
   if (turnstileSecret) {
     if (!turnstileToken) {
@@ -84,22 +92,24 @@ export async function submitContact(
     }
   }
 
-  // 4. Persist to Supabase
+  // 5. Persist to Supabase
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const supabaseKey =
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
     process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
   if (!supabaseUrl || !supabaseKey) {
     return {
       success: false,
-      message:
-        "Contact backend isn't configured yet. Add NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in your environment.",
+      message: "Contact form is temporarily unavailable. Please try again later.",
     };
   }
 
   try {
-    const supabase = createClient(supabaseUrl, supabaseKey);
+    const supabase = createClient(supabaseUrl, supabaseKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
     const { error: dbError } = await supabase
       .from("contacts")
       .insert([{ name, email, message }]);
@@ -115,11 +125,11 @@ export async function submitContact(
     console.error("Supabase error:", err);
     return {
       success: false,
-      message: "Database error occurred. Please try again later.",
+      message: "Could not save your message right now. Please try again later.",
     };
   }
 
-  // 5. Send notification email via Resend (server-side only)
+  // 6. Send notification email via Resend (server-side only)
   const resendApiKey = process.env.RESEND_API_KEY;
   const notifyTo = process.env.CONTACT_NOTIFICATION_EMAIL;
   if (resendApiKey && notifyTo) {
@@ -134,7 +144,6 @@ export async function submitContact(
         text: `Name: ${name}\nEmail: ${email}\n\nMessage:\n${message}`,
       });
     } catch (err) {
-      // Do not fail the submission if email delivery has a transient issue
       console.error("Resend email error:", err);
     }
   }

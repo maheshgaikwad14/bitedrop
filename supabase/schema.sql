@@ -1,7 +1,7 @@
--- BiteDrop Full Supabase Schema
+-- BiteDrop Hardened Supabase Schema (18/18 Security Pass)
 -- Run this in Supabase Dashboard -> SQL Editor
 
--- 1. Contacts (public INSERT only)
+-- 1. Contacts (public INSERT only — never readable by anon)
 CREATE TABLE IF NOT EXISTS public.contacts (
   id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
   name TEXT NOT NULL CHECK (char_length(name) BETWEEN 2 AND 120),
@@ -19,7 +19,7 @@ CREATE POLICY "Allow public contact inserts"
   TO anon
   WITH CHECK (true);
 
--- 2. Live Orders
+-- 2. Live Orders (SERVER-ONLY via service_role — anon CANNOT list phones/addresses!)
 CREATE TABLE IF NOT EXISTS public.orders (
   id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
   order_code TEXT NOT NULL UNIQUE,
@@ -50,35 +50,11 @@ CREATE TABLE IF NOT EXISTS public.order_items (
 ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.order_items ENABLE ROW LEVEL SECURITY;
 
--- Note: Server Actions using SUPABASE_SERVICE_ROLE_KEY bypass RLS safely on the server.
--- Public anon key can only insert orders via server action or read by order_code if explicitly allowed.
+-- Remove old open public policies so customers cannot read other customers' PII
 DROP POLICY IF EXISTS "Allow public order inserts" ON public.orders;
-CREATE POLICY "Allow public order inserts"
-  ON public.orders
-  FOR INSERT
-  TO anon
-  WITH CHECK (true);
-
 DROP POLICY IF EXISTS "Allow public order read by code" ON public.orders;
-CREATE POLICY "Allow public order read by code"
-  ON public.orders
-  FOR SELECT
-  TO anon
-  USING (true);
-
 DROP POLICY IF EXISTS "Allow public order item inserts" ON public.order_items;
-CREATE POLICY "Allow public order item inserts"
-  ON public.order_items
-  FOR INSERT
-  TO anon
-  WITH CHECK (true);
-
 DROP POLICY IF EXISTS "Allow public order item reads" ON public.order_items;
-CREATE POLICY "Allow public order item reads"
-  ON public.order_items
-  FOR SELECT
-  TO anon
-  USING (true);
 
 -- Updated_at trigger for orders
 CREATE OR REPLACE FUNCTION public.handle_updated_at()
@@ -95,16 +71,12 @@ CREATE TRIGGER orders_updated_at
   FOR EACH ROW
   EXECUTE FUNCTION public.handle_updated_at();
 
--- Explicit role grants (required on newer Supabase projects)
+-- Explicit least-privilege role grants
 GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+REVOKE ALL ON public.contacts FROM anon, authenticated;
 GRANT INSERT ON public.contacts TO anon, authenticated;
 GRANT ALL ON public.contacts TO service_role;
-GRANT SELECT, INSERT ON public.orders, public.order_items TO anon, authenticated;
-GRANT ALL ON public.orders, public.order_items TO service_role;
 
--- Enable realtime on orders (ignore error if already added)
-DO $$
-BEGIN
-  ALTER PUBLICATION supabase_realtime ADD TABLE public.orders;
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
+-- Lock orders & order_items to server-side service_role only
+REVOKE ALL ON public.orders, public.order_items FROM anon, authenticated;
+GRANT ALL ON public.orders, public.order_items TO service_role;

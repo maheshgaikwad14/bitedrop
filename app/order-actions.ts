@@ -2,6 +2,13 @@
 
 import { createClient } from "@supabase/supabase-js";
 import { DISHES } from "@/lib/data";
+import {
+  checkRateLimit,
+  ORDER_CODE_RE,
+  PHONE_RE,
+  safeEqualSecret,
+  sanitizeText,
+} from "@/lib/security";
 
 export type OrderStatus =
   | "confirmed"
@@ -9,6 +16,14 @@ export type OrderStatus =
   | "out_for_delivery"
   | "delivered"
   | "cancelled";
+
+const ALLOWED_STATUSES: readonly OrderStatus[] = [
+  "confirmed",
+  "preparing",
+  "out_for_delivery",
+  "delivered",
+  "cancelled",
+];
 
 export interface LiveOrderItem {
   dish_id: string;
@@ -35,23 +50,18 @@ export interface LiveOrder {
   order_items?: LiveOrderItem[];
 }
 
-function getSupabaseServer(preferServiceRole = false) {
+function getSupabaseAdmin() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const key =
-    (preferServiceRole && process.env.SUPABASE_SERVICE_ROLE_KEY) ||
-    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-
-  if (!url || !key) return null;
-  return createClient(url, key);
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !serviceKey) return null;
+  return createClient(url, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
 }
 
 export async function isBackendConfigured(): Promise<boolean> {
   return Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-      (process.env.SUPABASE_SERVICE_ROLE_KEY ||
-        process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-        process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY)
+    process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY
   );
 }
 
@@ -67,21 +77,34 @@ export async function createOrderAction(input: {
   order?: LiveOrder;
   error?: string;
 }> {
-  const name = input.customerName.trim();
-  const phone = input.customerPhone.replace(/[^\d+]/g, "").trim();
-  const address = input.deliveryAddress.trim();
+  const rl = await checkRateLimit("create_order", 10, 60_000);
+  if (!rl.allowed) {
+    return {
+      ok: false,
+      persisted: false,
+      error: `Too many order attempts. Please wait ${rl.retryAfterSec}s and try again.`,
+    };
+  }
+
+  const name = sanitizeText(String(input.customerName || ""), 120);
+  const phone = String(input.customerPhone || "").replace(/[^\d+]/g, "").slice(0, 16);
+  const address = sanitizeText(String(input.deliveryAddress || ""), 500);
+  const allowedMethods = new Set(["UPI", "Card", "COD"]);
+  const paymentMethod = allowedMethods.has(input.paymentMethod)
+    ? input.paymentMethod
+    : "COD";
 
   if (name.length < 2) {
     return { ok: false, persisted: false, error: "Please enter your name." };
   }
-  if (phone.length < 8) {
-    return { ok: false, persisted: false, error: "Please enter a valid phone number." };
+  if (!PHONE_RE.test(phone)) {
+    return { ok: false, persisted: false, error: "Please enter a valid mobile number." };
   }
   if (address.length < 5) {
     return { ok: false, persisted: false, error: "Please enter a delivery address." };
   }
-  if (!Array.isArray(input.items) || input.items.length === 0) {
-    return { ok: false, persisted: false, error: "Your cart is empty." };
+  if (!Array.isArray(input.items) || input.items.length === 0 || input.items.length > 30) {
+    return { ok: false, persisted: false, error: "Your cart is empty or invalid." };
   }
 
   // Recompute authoritative prices server-side (never trust client totals)
@@ -118,7 +141,7 @@ export async function createOrderAction(input: {
     customer_name: name,
     customer_phone: phone,
     delivery_address: address,
-    payment_method: input.paymentMethod,
+    payment_method: paymentMethod,
     payment_status: "pending",
     status: "confirmed",
     subtotal,
@@ -129,9 +152,8 @@ export async function createOrderAction(input: {
     order_items: resolvedItems,
   };
 
-  const supabase = getSupabaseServer(true);
+  const supabase = getSupabaseAdmin();
   if (!supabase) {
-    // Graceful local-demo fallback until Supabase keys are configured
     return { ok: true, persisted: false, order: orderDraft };
   }
 
@@ -144,7 +166,7 @@ export async function createOrderAction(input: {
           customer_name: name,
           customer_phone: phone,
           delivery_address: address,
-          payment_method: input.paymentMethod,
+          payment_method: paymentMethod,
           payment_status: "pending",
           status: "confirmed",
           subtotal,
@@ -153,7 +175,7 @@ export async function createOrderAction(input: {
           eta_mins: maxEta,
         },
       ])
-      .select("*")
+      .select("id, order_code, status, subtotal, delivery_fee, total, eta_mins, payment_method, payment_status, created_at, delivery_address, customer_name")
       .single();
 
     if (orderErr || !inserted) {
@@ -161,7 +183,7 @@ export async function createOrderAction(input: {
       return {
         ok: false,
         persisted: false,
-        error: "Could not save order to database. Check Supabase schema/keys.",
+        error: "Could not save order right now. Please try again.",
       };
     }
 
@@ -179,7 +201,11 @@ export async function createOrderAction(input: {
     return {
       ok: true,
       persisted: true,
-      order: { ...(inserted as LiveOrder), order_items: resolvedItems },
+      order: {
+        ...(inserted as LiveOrder),
+        customer_phone: "",
+        order_items: resolvedItems,
+      },
     };
   } catch (err) {
     console.error("createOrderAction error:", err);
@@ -193,30 +219,45 @@ export async function getOrderByCodeAction(orderCode: string): Promise<{
   order?: LiveOrder;
   error?: string;
 }> {
-  const code = orderCode.trim().toUpperCase();
-  if (!code) return { ok: false, persisted: false, error: "Order ID required." };
+  const rl = await checkRateLimit("track_order", 30, 60_000);
+  if (!rl.allowed) {
+    return { ok: false, persisted: true, error: "Too many requests. Please slow down." };
+  }
 
-  const supabase = getSupabaseServer(true);
+  const code = sanitizeText(String(orderCode || ""), 20).toUpperCase();
+  if (!ORDER_CODE_RE.test(code)) {
+    return { ok: false, persisted: true, error: "Invalid Order ID format (expected BD-123456)." };
+  }
+
+  const supabase = getSupabaseAdmin();
   if (!supabase) return { ok: false, persisted: false, error: "Backend not connected." };
 
   const { data, error } = await supabase
     .from("orders")
-    .select("*, order_items(*)")
+    .select(
+      "order_code, status, subtotal, delivery_fee, total, eta_mins, payment_method, payment_status, created_at, delivery_address, order_items(dish_id, dish_name, restaurant, unit_price, quantity)"
+    )
     .eq("order_code", code)
     .maybeSingle();
 
   if (error) {
-    return { ok: false, persisted: true, error: error.message };
+    console.error("getOrderByCodeAction error:", error.message);
+    return { ok: false, persisted: true, error: "Could not fetch order status." };
   }
   if (!data) {
     return { ok: false, persisted: true, error: `Order ${code} not found.` };
   }
-  return { ok: true, persisted: true, order: data as LiveOrder };
+  return {
+    ok: true,
+    persisted: true,
+    // Do NOT expose customer_name or customer_phone on public tracking endpoint
+    order: { ...(data as unknown as LiveOrder), customer_name: "", customer_phone: "" },
+  };
 }
 
 function checkAdminPin(pin: string): boolean {
   const expected = process.env.ADMIN_PIN || "";
-  return expected.length > 0 && pin === expected;
+  return safeEqualSecret(pin, expected);
 }
 
 export async function getAdminOrdersAction(pin: string): Promise<{
@@ -224,21 +265,24 @@ export async function getAdminOrdersAction(pin: string): Promise<{
   orders?: LiveOrder[];
   error?: string;
 }> {
-  if (!process.env.ADMIN_PIN) {
+  const rl = await checkRateLimit("admin_auth", 8, 60_000);
+  if (!rl.allowed) {
     return {
       ok: false,
-      error: "ADMIN_PIN is not set in environment variables.",
+      error: `Too many passcode attempts. Try again in ${rl.retryAfterSec}s.`,
     };
   }
-  if (!checkAdminPin(pin)) {
+
+  if (!process.env.ADMIN_PIN) {
+    return { ok: false, error: "ADMIN_PIN is not configured on the server." };
+  }
+  if (!checkAdminPin(String(pin || ""))) {
     return { ok: false, error: "Invalid admin passcode." };
   }
-  const supabase = getSupabaseServer(true);
+
+  const supabase = getSupabaseAdmin();
   if (!supabase) {
-    return {
-      ok: false,
-      error: "Supabase is not configured. Add NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.",
-    };
+    return { ok: false, error: "Server database is not configured." };
   }
 
   const { data, error } = await supabase
@@ -247,7 +291,10 @@ export async function getAdminOrdersAction(pin: string): Promise<{
     .order("created_at", { ascending: false })
     .limit(50);
 
-  if (error) return { ok: false, error: error.message };
+  if (error) {
+    console.error("getAdminOrdersAction error:", error.message);
+    return { ok: false, error: "Could not load orders." };
+  }
   return { ok: true, orders: (data || []) as LiveOrder[] };
 }
 
@@ -256,15 +303,32 @@ export async function updateOrderStatusAction(
   orderCode: string,
   status: OrderStatus
 ): Promise<{ ok: boolean; error?: string }> {
-  if (!checkAdminPin(pin)) return { ok: false, error: "Unauthorized." };
-  const supabase = getSupabaseServer(true);
-  if (!supabase) return { ok: false, error: "Supabase not configured." };
+  const rl = await checkRateLimit("admin_update", 20, 60_000);
+  if (!rl.allowed) {
+    return { ok: false, error: "Rate limit exceeded. Please wait." };
+  }
+
+  if (!checkAdminPin(String(pin || ""))) {
+    return { ok: false, error: "Unauthorized." };
+  }
+  if (!ORDER_CODE_RE.test(orderCode)) {
+    return { ok: false, error: "Invalid order code." };
+  }
+  if (!ALLOWED_STATUSES.includes(status)) {
+    return { ok: false, error: "Invalid status." };
+  }
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return { ok: false, error: "Server database is not configured." };
 
   const { error } = await supabase
     .from("orders")
     .update({ status })
     .eq("order_code", orderCode);
 
-  if (error) return { ok: false, error: error.message };
+  if (error) {
+    console.error("updateOrderStatusAction error:", error.message);
+    return { ok: false, error: "Could not update order status." };
+  }
   return { ok: true };
 }
