@@ -1,5 +1,6 @@
 "use server";
 
+import { randomInt } from "crypto";
 import { createClient } from "@supabase/supabase-js";
 import { DISHES } from "@/lib/data";
 import {
@@ -107,14 +108,22 @@ export async function createOrderAction(input: {
     return { ok: false, persisted: false, error: "Your cart is empty or invalid." };
   }
 
-  // Recompute authoritative prices server-side (never trust client totals)
+  // Aggregate duplicate dishIds and recompute authoritative prices server-side
+  const qtyByDish = new Map<string, number>();
+  for (const raw of input.items) {
+    if (!raw || typeof raw.dishId !== "string") continue;
+    const rawQty = Math.floor(Number(raw.quantity) || 0);
+    if (rawQty <= 0) continue;
+    const prev = qtyByDish.get(raw.dishId) ?? 0;
+    qtyByDish.set(raw.dishId, Math.min(20, prev + rawQty));
+  }
+
   const resolvedItems: LiveOrderItem[] = [];
   let maxEta = 20;
   let allFree = true;
 
-  for (const raw of input.items) {
-    const qty = Math.max(1, Math.min(20, Math.floor(Number(raw.quantity) || 0)));
-    const dish = DISHES.find((d) => d.id === raw.dishId);
+  for (const [dishId, qty] of qtyByDish.entries()) {
+    const dish = DISHES.find((d) => d.id === dishId);
     if (!dish) continue;
     resolvedItems.push({
       dish_id: dish.id,
@@ -134,7 +143,8 @@ export async function createOrderAction(input: {
   const subtotal = resolvedItems.reduce((s, i) => s + i.unit_price * i.quantity, 0);
   const delivery_fee = subtotal >= 149 || allFree ? 0 : 15;
   const total = subtotal + delivery_fee;
-  const order_code = `BD-${Math.floor(100000 + Math.random() * 900000)}`;
+  // Cryptographically secure 6-digit order code
+  const order_code = `BD-${randomInt(100000, 1000000)}`;
 
   const orderDraft: LiveOrder = {
     order_code,
@@ -196,6 +206,13 @@ export async function createOrderAction(input: {
 
     if (itemsErr) {
       console.error("order_items_insert_failed", itemsErr.code ?? "unknown");
+      // Clean up orphan order row so kitchen never receives an empty order
+      await supabase.from("orders").delete().eq("id", inserted.id);
+      return {
+        ok: false,
+        persisted: false,
+        error: "Could not save order items. Please try again.",
+      };
     }
 
     return {
@@ -247,11 +264,21 @@ export async function getOrderByCodeAction(orderCode: string): Promise<{
   if (!data) {
     return { ok: false, persisted: true, error: `Order ${code} not found.` };
   }
+  const rawAddr = String((data as { delivery_address?: string }).delivery_address || "");
+  const addrParts = rawAddr.split(",").map((p) => p.trim()).filter(Boolean);
+  const maskedAddress =
+    addrParts.length > 1 ? `••••, ${addrParts.slice(-2).join(", ")}` : "Verified address";
+
   return {
     ok: true,
     persisted: true,
-    // Do NOT expose customer_name or customer_phone on public tracking endpoint
-    order: { ...(data as unknown as LiveOrder), customer_name: "", customer_phone: "" },
+    // Strip customer PII (name, phone, exact street/flat) on public tracking endpoint
+    order: {
+      ...(data as unknown as LiveOrder),
+      customer_name: "",
+      customer_phone: "",
+      delivery_address: maskedAddress,
+    },
   };
 }
 

@@ -100,14 +100,29 @@ export default function AdminPage() {
           <h1 className="text-2xl font-extrabold text-white">Live Kitchen Queue</h1>
           <p className="text-sm text-zinc-400">{orders.length} recent orders</p>
         </div>
-        <button
-          type="button"
-          onClick={() => void loadOrders(pin)}
-          className="inline-flex items-center gap-2 rounded-xl border border-[#262633] bg-[#121218] px-4 py-2 text-xs font-semibold text-zinc-200 hover:border-emerald-500/40"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-          Refresh
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void loadOrders(pin)}
+            className="inline-flex items-center gap-2 rounded-xl border border-[#262633] bg-[#121218] px-4 py-2 text-xs font-semibold text-zinc-200 hover:border-emerald-500/40"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            Refresh
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setUnlocked(false);
+              setPin("");
+              setOrders([]);
+              setError("");
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/20"
+          >
+            <Lock className="h-3.5 w-3.5" />
+            Lock
+          </button>
+        </div>
       </div>
 
       {error && (
