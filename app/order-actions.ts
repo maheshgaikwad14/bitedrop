@@ -179,7 +179,7 @@ export async function createOrderAction(input: {
       .single();
 
     if (orderErr || !inserted) {
-      console.error("Order insert failed:", orderErr?.message);
+      console.error("order_insert_failed", orderErr?.code ?? "unknown");
       return {
         ok: false,
         persisted: false,
@@ -195,7 +195,7 @@ export async function createOrderAction(input: {
     );
 
     if (itemsErr) {
-      console.error("Order items insert failed:", itemsErr.message);
+      console.error("order_items_insert_failed", itemsErr.code ?? "unknown");
     }
 
     return {
@@ -207,8 +207,8 @@ export async function createOrderAction(input: {
         order_items: resolvedItems,
       },
     };
-  } catch (err) {
-    console.error("createOrderAction error:", err);
+  } catch {
+    console.error("order_create_exception");
     return { ok: false, persisted: false, error: "Server error placing order." };
   }
 }
@@ -241,7 +241,7 @@ export async function getOrderByCodeAction(orderCode: string): Promise<{
     .maybeSingle();
 
   if (error) {
-    console.error("getOrderByCodeAction error:", error.message);
+    console.error("order_lookup_failed", error.code ?? "unknown");
     return { ok: false, persisted: true, error: "Could not fetch order status." };
   }
   if (!data) {
@@ -292,7 +292,7 @@ export async function getAdminOrdersAction(pin: string): Promise<{
     .limit(50);
 
   if (error) {
-    console.error("getAdminOrdersAction error:", error.message);
+    console.error("admin_orders_load_failed", error.code ?? "unknown");
     return { ok: false, error: "Could not load orders." };
   }
   return { ok: true, orders: (data || []) as LiveOrder[] };
@@ -327,7 +327,7 @@ export async function updateOrderStatusAction(
     .eq("order_code", orderCode);
 
   if (error) {
-    console.error("updateOrderStatusAction error:", error.message);
+    console.error("admin_order_update_failed", error.code ?? "unknown");
     return { ok: false, error: "Could not update order status." };
   }
   return { ok: true };

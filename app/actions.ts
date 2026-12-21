@@ -115,14 +115,14 @@ export async function submitContact(
       .insert([{ name, email, message }]);
 
     if (dbError) {
-      console.error("Supabase contact insert failed:", dbError.message);
+      console.error("contact_insert_failed", dbError.code ?? "unknown");
       return {
         success: false,
         message: "Could not save your message right now. Please try again later.",
       };
     }
-  } catch (err) {
-    console.error("Supabase error:", err);
+  } catch {
+    console.error("contact_insert_exception");
     return {
       success: false,
       message: "Could not save your message right now. Please try again later.",
@@ -143,8 +143,8 @@ export async function submitContact(
         subject: `New BiteDrop Inquiry from ${name}`,
         text: `Name: ${name}\nEmail: ${email}\n\nMessage:\n${message}`,
       });
-    } catch (err) {
-      console.error("Resend email error:", err);
+    } catch {
+      console.error("contact_email_send_failed");
     }
   }
 
